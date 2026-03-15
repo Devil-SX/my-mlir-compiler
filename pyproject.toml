@@ -1,0 +1,26 @@
+[project]
+name = "my-mlir-compiler"
+version = "0.1.0"
+description = "A lightweight MLIR compiler and simulator for ONNX vision models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "huggingface-hub>=0.36.0",
+  "numpy>=1.26.4",
+  "onnx>=1.16.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4.0",
+]
+
+[project.scripts]
+my-mlir-compiler = "my_mlir_compiler.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+package = true

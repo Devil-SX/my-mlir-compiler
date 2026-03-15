@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+
+pytest.importorskip("onnx")
+
+from my_mlir_compiler.compiler import compile_onnx_to_isa
+from my_mlir_compiler.config import HardwareConfig
+from my_mlir_compiler.sample_models import generate_sample_models
+from my_mlir_compiler.simulator import simulate_trace
+
+
+@pytest.mark.parametrize("model_name", ["resnet_mini", "vit_mini"])
+def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> None:
+    models = generate_sample_models(tmp_path / "models")
+    output_dir = tmp_path / "out" / model_name
+
+    artifacts = compile_onnx_to_isa(models[model_name], output_dir, HardwareConfig())
+    metrics = simulate_trace(artifacts.instructions, output_dir, HardwareConfig(), perfetto=True)
+
+    assert artifacts.instructions
+    assert artifacts.mlir_path.exists()
+    assert artifacts.trace_path.exists()
+    assert artifacts.summary_path.exists()
+    assert (output_dir / "simulation_metrics.json").exists()
+    assert (output_dir / "perfetto_trace.json").exists()
+    assert metrics.instruction_count == len(artifacts.instructions)
+    assert metrics.total_cycles > 0
+    assert metrics.total_dram_bytes_read >= 0
+    assert metrics.total_sram_bytes_written >= 0
+    assert 0.0 <= metrics.average_cache_hit_rate <= 1.0
+    assert 0.0 <= metrics.average_lane_utilization <= 1.0
+    assert "compute" in metrics.stage_cycle_breakdown
+    assert "dma_read" in metrics.stage_cycle_breakdown
+    assert "dma_write" in metrics.stage_cycle_breakdown
+    assert artifacts.summary["unknown_shape_outputs"] == 0
+    assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
+    assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)
+
+    trace = json.loads((output_dir / "perfetto_trace.json").read_text(encoding="utf-8"))
+    thread_names = {
+        event["args"]["name"]
+        for event in trace["traceEvents"]
+        if event.get("ph") == "M" and event.get("name") == "thread_name"
+    }
+    assert thread_names == {"Dispatch", "DMA Read", "DMA Write", "SRAM", "Compute", "Blocks"}

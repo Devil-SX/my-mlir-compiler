@@ -77,3 +77,17 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
         if event.get("ph") == "M" and event.get("name") == "thread_name"
     }
     assert thread_names == {"Dispatch", "Stall", "DMA Read", "DMA Write", "SRAM", "Compute", "Blocks"}
+
+    # Roofline analysis validation
+    assert (output_dir / "roofline.json").exists()
+    roofline = metrics.roofline
+    assert roofline is not None
+    assert roofline.peak_compute_gflops > 0
+    assert roofline.peak_memory_bw_gbs > 0
+    assert roofline.ridge_point > 0
+    assert len(roofline.points) > 0
+    assert len(roofline.category_summary) > 0
+    assert roofline.compute_bound_fraction + roofline.memory_bound_fraction == 1.0
+    for point in roofline.points:
+        assert point.boundedness in ("compute-bound", "memory-bound")
+        assert 0.0 <= point.efficiency <= 1.0

@@ -8,6 +8,7 @@ import json
 from .config import HardwareConfig
 from .ir_types import IsaInstruction, dtype_nbytes
 from .perfetto import export_perfetto_trace
+from .roofline import RooflineAnalysis, analyze_roofline, export_roofline, format_roofline_ascii
 
 
 @dataclass
@@ -40,6 +41,7 @@ class SimulationMetrics:
     total_contention_cycles: int
     total_sram_bank_conflicts: int
     dram_bandwidth_utilization: float
+    roofline: RooflineAnalysis | None
     opcode_histogram: dict[str, int]
     stage_cycle_breakdown: dict[str, int]
     instruction_reports: list[dict[str, object]] = field(default_factory=list)
@@ -418,10 +420,16 @@ def simulate_trace(
         dram_bandwidth_utilization=(
             total_dram_busy_cycles / total_cycles if total_cycles > 0 else 0.0
         ),
+        roofline=None,  # filled below
         opcode_histogram=histogram,
         stage_cycle_breakdown=stage_breakdown,
         instruction_reports=instruction_reports,
     )
+
+    # Roofline analysis
+    roofline = analyze_roofline(instructions, config)
+    metrics.roofline = roofline
+    export_roofline(roofline, output_dir / "roofline.json")
 
     metrics_path = output_dir / "simulation_metrics.json"
     metrics_path.write_text(json.dumps(metrics.to_dict(), indent=2), encoding="utf-8")

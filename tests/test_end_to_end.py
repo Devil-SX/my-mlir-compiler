@@ -52,6 +52,13 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
     for inst in artifacts.instructions:
         assert inst.pipeline_end_cycle >= inst.pipeline_start_cycle
         assert inst.stall_cycles >= 0
+    # Data reuse analysis validation
+    assert metrics.average_data_reuse_factor >= 1.0
+    assert metrics.overall_arithmetic_intensity >= 0.0
+    # Compute instructions should have meaningful reuse
+    compute_insts = [i for i in artifacts.instructions if i.macs > 0]
+    assert all(i.data_reuse_factor >= 1.0 for i in compute_insts)
+    assert all(i.arithmetic_intensity >= 0.0 for i in compute_insts)
     assert artifacts.summary["unknown_shape_outputs"] == 0
     assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
     assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)

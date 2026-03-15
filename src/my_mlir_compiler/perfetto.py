@@ -144,6 +144,8 @@ def export_perfetto_trace(
                 "energy_compute_pj": instruction.energy_compute_pj,
                 "energy_sram_pj": instruction.energy_sram_pj,
                 "energy_dram_pj": instruction.energy_dram_pj,
+                "data_reuse_factor": instruction.data_reuse_factor,
+                "arithmetic_intensity": round(instruction.arithmetic_intensity, 2),
             }
             if stage_name in ("dispatch", "stall"):
                 args = {

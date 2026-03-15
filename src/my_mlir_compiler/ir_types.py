@@ -74,6 +74,8 @@ class IsaInstruction:
     cache_hit_rate: float = 0.0
     lane_utilization: float = 0.0
     throughput_factor: float = 1.0
+    data_reuse_factor: float = 1.0
+    arithmetic_intensity: float = 0.0
     energy_compute_pj: float = 0.0
     energy_sram_pj: float = 0.0
     energy_dram_pj: float = 0.0

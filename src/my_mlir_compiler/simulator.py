@@ -35,6 +35,8 @@ class SimulationMetrics:
     total_stall_cycles: int
     total_bubble_cycles: int
     pipeline_efficiency: float
+    average_data_reuse_factor: float
+    overall_arithmetic_intensity: float
     opcode_histogram: dict[str, int]
     stage_cycle_breakdown: dict[str, int]
     instruction_reports: list[dict[str, object]] = field(default_factory=list)
@@ -297,6 +299,8 @@ def simulate_trace(
                 "energy_sram_pj": instruction.energy_sram_pj,
                 "energy_dram_pj": instruction.energy_dram_pj,
                 "throughput_factor": instruction.throughput_factor,
+                "data_reuse_factor": instruction.data_reuse_factor,
+                "arithmetic_intensity": instruction.arithmetic_intensity,
             }
         )
 
@@ -306,6 +310,15 @@ def simulate_trace(
     # Compute pipeline efficiency: ratio of useful compute cycles to total wall time.
     total_useful_compute = stage_breakdown["compute"]
     pipeline_efficiency = total_useful_compute / total_cycles if total_cycles > 0 else 0.0
+
+    # Aggregate data reuse metrics.
+    compute_instructions = [i for i in instructions if i.macs > 0]
+    avg_reuse = (
+        sum(i.data_reuse_factor for i in compute_instructions) / len(compute_instructions)
+        if compute_instructions else 1.0
+    )
+    total_mem = total_bytes_read + total_bytes_written
+    overall_ai = total_macs / total_mem if total_mem > 0 else 0.0
 
     metrics = SimulationMetrics(
         instruction_count=len(instructions),
@@ -335,6 +348,8 @@ def simulate_trace(
         total_stall_cycles=total_stall_cycles,
         total_bubble_cycles=total_bubble_cycles,
         pipeline_efficiency=pipeline_efficiency,
+        average_data_reuse_factor=avg_reuse,
+        overall_arithmetic_intensity=overall_ai,
         opcode_histogram=histogram,
         stage_cycle_breakdown=stage_breakdown,
         instruction_reports=instruction_reports,

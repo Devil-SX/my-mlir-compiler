@@ -512,6 +512,119 @@ def _block_name(node_name: str) -> str:
     return "/".join(parts[: min(3, len(parts))])
 
 
+def _compute_reuse_hit_rate(
+    *,
+    bytes_read: int,
+    bytes_written: int,
+    macs: int,
+    category: str,
+    config: HardwareConfig,
+    attributes: dict[str, Any],
+) -> tuple[float, float, float]:
+    """Analytically compute SRAM hit rate based on data reuse patterns.
+
+    Returns (cache_hit_rate, data_reuse_factor, arithmetic_intensity).
+
+    Data reuse factor = (total_bytes_touched_without_reuse) / (actual_dram_traffic).
+    A higher factor means more data stays in SRAM and is reused.
+
+    Arithmetic intensity = MACs / bytes_moved (ops/byte), used for roofline analysis.
+    """
+    working_set = bytes_read + bytes_written
+
+    # For DMA ops, no reuse — data is explicitly moved.
+    kind = attributes.get("kind", "")
+    if kind in ("tile_prefetch", "tile_commit"):
+        return 0.0, 1.0, 0.0
+
+    # For tiled compute ops, compute reuse from tile geometry.
+    tile_shape = attributes.get("tile_shape")
+    if tile_shape and category == "compute.conv" and len(tile_shape) == 5:
+        # tile_shape = [spatial, cout, cin, kh, kw]
+        spatial, cout, cin, kh, kw = tile_shape
+        tile_indices = attributes.get("tile_indices", {})
+
+        # Input activation reuse: same spatial tile is read for each cout_tile.
+        # If we have C output channel tiles, input is reused C times.
+        input_tile_bytes = spatial * cin * kh * kw * 4  # approximate FP32
+        weight_tile_bytes = cout * cin * kh * kw * 4
+        output_tile_bytes = spatial * cout * 4
+
+        # The tile fits in SRAM? If so, high hit rate.
+        total_tile = input_tile_bytes + weight_tile_bytes + output_tile_bytes
+        fits_in_sram = total_tile <= config.sram_capacity_bytes
+
+        if fits_in_sram:
+            # When tiles fit, most reads come from SRAM after initial load.
+            # Input reuse across cout tiles, weight reuse across spatial tiles.
+            # Estimate: only the first load of each tile is a DRAM miss.
+            # Subsequent accesses hit SRAM.
+            reuse_factor = max(1.0, (cin * kh * kw) / max(1, min(spatial, cout)))
+            hit_rate = min(0.98, 1.0 - (1.0 / max(1.0, reuse_factor)))
+        else:
+            # Tile doesn't fit — poor reuse, thrashing.
+            overflow_ratio = total_tile / config.sram_capacity_bytes
+            hit_rate = max(0.1, 0.7 / overflow_ratio)
+            reuse_factor = max(1.0, 1.0 / overflow_ratio)
+
+        ai = macs / max(1, bytes_read + bytes_written)
+        return hit_rate, reuse_factor, ai
+
+    if tile_shape and category == "compute.matmul":
+        # tile_shape is not set for matmul tiles in the same way, but we can
+        # derive reuse from the shapes. For tiled matmul: A[m,k] * B[k,n] = C[m,n]
+        # A is reused n_tiles times, B is reused m_tiles times.
+        if len(tile_shape) >= 3:
+            m, n, k = tile_shape[:3]
+        else:
+            m = n = k = 1
+
+        tile_a = m * k * 4
+        tile_b = k * n * 4
+        tile_c = m * n * 4
+        total_tile = tile_a + tile_b + tile_c
+        fits_in_sram = total_tile <= config.sram_capacity_bytes
+
+        if fits_in_sram:
+            reuse_factor = max(1.0, k / max(1, min(m, n)))
+            hit_rate = min(0.98, 1.0 - (1.0 / max(1.0, reuse_factor)))
+        else:
+            overflow_ratio = total_tile / config.sram_capacity_bytes
+            hit_rate = max(0.1, 0.7 / overflow_ratio)
+            reuse_factor = 1.0
+
+        ai = macs / max(1, bytes_read + bytes_written)
+        return hit_rate, reuse_factor, ai
+
+    # For non-tiled ops, use working-set-based heuristic (original behavior)
+    # but with more realistic capacity modeling.
+    base_rate = config.sram_hit_rate_compute if category.startswith("compute") else config.sram_hit_rate_dataflow
+
+    if working_set == 0:
+        return base_rate, 1.0, 0.0
+
+    # Multi-tier capacity penalty: gradual degradation as working set grows.
+    fraction = working_set / max(config.sram_capacity_bytes, 1)
+    if fraction <= 0.25:
+        # Small working set: excellent locality
+        hit_rate = min(0.99, base_rate)
+    elif fraction <= 0.75:
+        # Medium: linear degradation
+        hit_rate = base_rate - (fraction - 0.25) * 0.6
+    elif fraction <= 1.0:
+        # Near capacity: steep drop
+        hit_rate = max(0.15, base_rate - 0.3 - (fraction - 0.75) * 1.2)
+    else:
+        # Exceeds SRAM: very poor, only cache-line-level temporal reuse
+        hit_rate = max(0.05, 0.15 / fraction)
+
+    hit_rate = max(0.0, min(1.0, hit_rate))
+    ai = macs / max(1, working_set) if macs else 0.0
+    reuse_factor = 1.0 / max(0.01, 1.0 - hit_rate) if hit_rate < 1.0 else 100.0
+
+    return hit_rate, reuse_factor, ai
+
+
 def _make_instruction(
     *,
     opcode: str,
@@ -534,8 +647,6 @@ def _make_instruction(
     peak_macs_per_cycle = config.compute_lanes * config.lane_width_macs
 
     # Apply operator-specific throughput scaling.
-    # effective_peak scales down (or up) the hardware's peak throughput
-    # to reflect that some ops (e.g. Softmax) need more cycles per element.
     tp_factor = _throughput_factor(source_op_type, config)
     effective_peak = peak_macs_per_cycle * tp_factor
     compute_cycles = ceil(macs / effective_peak) if macs and effective_peak > 0 else 0
@@ -543,10 +654,17 @@ def _make_instruction(
     if compute_cycles > 0:
         lane_utilization = min(1.0, macs / (compute_cycles * peak_macs_per_cycle))
 
-    base_hit_rate = config.sram_hit_rate_compute if category.startswith("compute") else config.sram_hit_rate_dataflow
-    working_set = bytes_read + bytes_written
-    capacity_penalty = min(0.5, working_set / max(config.sram_capacity_bytes, 1))
-    cache_hit_rate = max(0.0, min(1.0, base_hit_rate - capacity_penalty))
+    attrs = attributes or {}
+
+    # Analytical data reuse model replaces the old heuristic hit rate.
+    cache_hit_rate, data_reuse_factor, arithmetic_intensity = _compute_reuse_hit_rate(
+        bytes_read=bytes_read,
+        bytes_written=bytes_written,
+        macs=macs,
+        category=category,
+        config=config,
+        attributes=attrs,
+    )
 
     if opcode == "DMA_LOAD":
         dram_bytes_read = bytes_read
@@ -623,11 +741,13 @@ def _make_instruction(
         cache_hit_rate=cache_hit_rate,
         lane_utilization=lane_utilization,
         throughput_factor=tp_factor,
+        data_reuse_factor=data_reuse_factor,
+        arithmetic_intensity=arithmetic_intensity,
         energy_compute_pj=energy_compute_pj,
         energy_sram_pj=energy_sram_pj,
         energy_dram_pj=energy_dram_pj,
         energy_total_pj=energy_total_pj,
-        attributes=attributes or {},
+        attributes=attrs,
     )
 
 

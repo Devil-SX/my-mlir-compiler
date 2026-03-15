@@ -49,3 +49,26 @@ class HardwareConfig:
     loop_orders: Tuple[str, ...] = ("mnk", "mkn", "nmk")
     enable_double_buffer_search: bool = True
     max_search_candidates: int = 24
+
+    # --- Energy model (pJ per operation, based on 45nm Horowitz 2014) ---
+    energy_mac_pj: float = 3.7          # pJ per FP32 MAC
+    energy_mac_int8_pj: float = 0.2     # pJ per INT8 MAC
+    energy_sram_read_pj_per_byte: float = 5.0   # pJ per byte SRAM read
+    energy_sram_write_pj_per_byte: float = 5.0  # pJ per byte SRAM write
+    energy_dram_read_pj_per_byte: float = 200.0  # pJ per byte DRAM read
+    energy_dram_write_pj_per_byte: float = 200.0 # pJ per byte DRAM write
+    energy_dispatch_pj: float = 10.0    # pJ per instruction dispatch
+
+    # --- Operator throughput scaling (relative to peak MACs/cycle) ---
+    # Values < 1.0 mean the functional unit runs slower for that op.
+    # Based on typical NPU/GPU ALU pipeline characteristics.
+    throughput_conv: float = 1.0        # dense systolic array, full throughput
+    throughput_matmul: float = 1.0      # dense systolic array, full throughput
+    throughput_elementwise: float = 1.0 # simple ALU, 1 op/lane/cycle
+    throughput_relu: float = 4.0        # comparison only, very cheap
+    throughput_softmax: float = 0.25    # exp + div + reduce: ~4x slower
+    throughput_layernorm: float = 0.5   # reduce + sqrt + mul: ~2x slower
+    throughput_batchnorm: float = 0.8   # scale + bias, slightly slower than relu
+    throughput_transcendental: float = 0.125  # Erf/Sqrt/Pow: special function unit
+    throughput_reduce: float = 0.5      # tree reduction, ~2x slower
+    throughput_pool: float = 0.75       # simple accumulate, slightly below peak

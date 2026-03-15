@@ -472,6 +472,39 @@ def _instruction_category(op_type: str) -> str:
     return "dataflow"
 
 
+def _throughput_factor(op_type: str, config: HardwareConfig) -> float:
+    """Return the effective throughput scaling factor for an op type.
+
+    A factor of 1.0 means the hardware runs at peak MACs/cycle.
+    Values > 1.0 mean the op is cheaper than a MAC (e.g. ReLU is a comparison).
+    Values < 1.0 mean the op requires more cycles per element (e.g. Softmax
+    needs exp/div which are multi-cycle on most NPUs).
+    """
+    mapping = {
+        "Conv": config.throughput_conv,
+        "MatMul": config.throughput_matmul,
+        "Gemm": config.throughput_matmul,
+        "Relu": config.throughput_relu,
+        "Add": config.throughput_elementwise,
+        "Mul": config.throughput_elementwise,
+        "Div": config.throughput_elementwise,
+        "Sub": config.throughput_elementwise,
+        "Where": config.throughput_elementwise,
+        "Equal": config.throughput_elementwise,
+        "Softmax": config.throughput_softmax,
+        "LayerNormalization": config.throughput_layernorm,
+        "BatchNormalization": config.throughput_batchnorm,
+        "Erf": config.throughput_transcendental,
+        "Sqrt": config.throughput_transcendental,
+        "Pow": config.throughput_transcendental,
+        "ReduceMean": config.throughput_reduce,
+        "GlobalAveragePool": config.throughput_pool,
+        "AveragePool": config.throughput_pool,
+        "MaxPool": config.throughput_pool,
+    }
+    return mapping.get(op_type, 1.0)
+
+
 def _block_name(node_name: str) -> str:
     parts = [part for part in node_name.split("/") if part]
     if not parts:
@@ -499,7 +532,13 @@ def _make_instruction(
     attributes: dict[str, Any] | None = None,
 ) -> IsaInstruction:
     peak_macs_per_cycle = config.compute_lanes * config.lane_width_macs
-    compute_cycles = ceil(macs / peak_macs_per_cycle) if macs else 0
+
+    # Apply operator-specific throughput scaling.
+    # effective_peak scales down (or up) the hardware's peak throughput
+    # to reflect that some ops (e.g. Softmax) need more cycles per element.
+    tp_factor = _throughput_factor(source_op_type, config)
+    effective_peak = peak_macs_per_cycle * tp_factor
+    compute_cycles = ceil(macs / effective_peak) if macs and effective_peak > 0 else 0
     lane_utilization = 0.0
     if compute_cycles > 0:
         lane_utilization = min(1.0, macs / (compute_cycles * peak_macs_per_cycle))
@@ -542,6 +581,21 @@ def _make_instruction(
     memory_cycles = dram_read_cycles + dram_write_cycles + sram_cycles
     latency_cycles = config.dispatch_cycles + memory_cycles + compute_cycles
 
+    # --- Energy estimation (pJ) ---
+    # Select per-MAC energy based on dtype (INT8 is much cheaper than FP32).
+    is_int8 = any(dt in ("i8", "int8", "u8", "uint8") for dt in input_dtypes)
+    mac_energy = config.energy_mac_int8_pj if is_int8 else config.energy_mac_pj
+    energy_compute_pj = macs * mac_energy
+    energy_sram_pj = (
+        sram_bytes_read * config.energy_sram_read_pj_per_byte
+        + sram_bytes_written * config.energy_sram_write_pj_per_byte
+    )
+    energy_dram_pj = (
+        dram_bytes_read * config.energy_dram_read_pj_per_byte
+        + dram_bytes_written * config.energy_dram_write_pj_per_byte
+    )
+    energy_total_pj = energy_compute_pj + energy_sram_pj + energy_dram_pj + config.energy_dispatch_pj
+
     return IsaInstruction(
         opcode=opcode,
         node_name=node_name,
@@ -568,6 +622,11 @@ def _make_instruction(
         dram_bytes_written=dram_bytes_written,
         cache_hit_rate=cache_hit_rate,
         lane_utilization=lane_utilization,
+        throughput_factor=tp_factor,
+        energy_compute_pj=energy_compute_pj,
+        energy_sram_pj=energy_sram_pj,
+        energy_dram_pj=energy_dram_pj,
+        energy_total_pj=energy_total_pj,
         attributes=attributes or {},
     )
 

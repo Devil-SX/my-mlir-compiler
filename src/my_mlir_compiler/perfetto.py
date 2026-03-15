@@ -124,11 +124,16 @@ def export_perfetto_trace(
                 "bytes_written": instruction.bytes_written,
                 "cache_hit_rate": instruction.cache_hit_rate,
                 "lane_utilization": instruction.lane_utilization,
+                "throughput_factor": instruction.throughput_factor,
                 "macs": instruction.macs,
                 "dram_bytes_read": instruction.dram_bytes_read,
                 "dram_bytes_written": instruction.dram_bytes_written,
                 "sram_bytes_read": instruction.sram_bytes_read,
                 "sram_bytes_written": instruction.sram_bytes_written,
+                "energy_total_pj": instruction.energy_total_pj,
+                "energy_compute_pj": instruction.energy_compute_pj,
+                "energy_sram_pj": instruction.energy_sram_pj,
+                "energy_dram_pj": instruction.energy_dram_pj,
             }
             if stage_name == "dispatch":
                 args = {

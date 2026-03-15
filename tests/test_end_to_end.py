@@ -37,6 +37,13 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
     assert "compute" in metrics.stage_cycle_breakdown
     assert "dma_read" in metrics.stage_cycle_breakdown
     assert "dma_write" in metrics.stage_cycle_breakdown
+    # Energy model validation
+    assert metrics.total_energy_pj > 0
+    assert metrics.energy_compute_pj >= 0
+    assert metrics.energy_sram_pj >= 0
+    assert metrics.energy_dram_pj >= 0
+    assert abs(metrics.total_energy_pj - (metrics.energy_compute_pj + metrics.energy_sram_pj + metrics.energy_dram_pj + len(artifacts.instructions) * 10.0)) < 1.0
+    assert len(metrics.energy_breakdown_by_category) > 0
     assert artifacts.summary["unknown_shape_outputs"] == 0
     assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
     assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)

@@ -27,6 +27,11 @@ class SimulationMetrics:
     dram_miss_count: int
     average_lane_utilization: float
     average_cache_hit_rate: float
+    total_energy_pj: float
+    energy_compute_pj: float
+    energy_sram_pj: float
+    energy_dram_pj: float
+    energy_breakdown_by_category: dict[str, float]
     opcode_histogram: dict[str, int]
     stage_cycle_breakdown: dict[str, int]
     instruction_reports: list[dict[str, object]] = field(default_factory=list)
@@ -87,6 +92,12 @@ def simulate_trace(
 
     sram_cache: OrderedDict[str, int] = OrderedDict()
     sram_used_bytes = 0
+
+    total_energy_pj = 0.0
+    energy_compute_pj = 0.0
+    energy_sram_pj = 0.0
+    energy_dram_pj = 0.0
+    energy_by_category: dict[str, float] = {}
 
     for instruction in instructions:
         histogram[instruction.opcode] = histogram.get(instruction.opcode, 0) + 1
@@ -180,6 +191,14 @@ def simulate_trace(
         instruction.cache_hit_rate = local_hit_rate
         instruction.lane_utilization = lane_utilization
 
+        # Accumulate energy from the compiler-computed per-instruction estimates.
+        total_energy_pj += instruction.energy_total_pj
+        energy_compute_pj += instruction.energy_compute_pj
+        energy_sram_pj += instruction.energy_sram_pj
+        energy_dram_pj += instruction.energy_dram_pj
+        cat = instruction.category or "unknown"
+        energy_by_category[cat] = energy_by_category.get(cat, 0.0) + instruction.energy_total_pj
+
         instruction_reports.append(
             {
                 "node_name": instruction.node_name,
@@ -196,6 +215,11 @@ def simulate_trace(
                 "sram_bytes_written": sram_write,
                 "lane_utilization": lane_utilization,
                 "cache_hit_rate": local_hit_rate,
+                "energy_total_pj": instruction.energy_total_pj,
+                "energy_compute_pj": instruction.energy_compute_pj,
+                "energy_sram_pj": instruction.energy_sram_pj,
+                "energy_dram_pj": instruction.energy_dram_pj,
+                "throughput_factor": instruction.throughput_factor,
             }
         )
 
@@ -219,6 +243,11 @@ def simulate_trace(
         average_cache_hit_rate=(
             total_cache_hit_rate / len(instructions) if instructions else 0.0
         ),
+        total_energy_pj=total_energy_pj,
+        energy_compute_pj=energy_compute_pj,
+        energy_sram_pj=energy_sram_pj,
+        energy_dram_pj=energy_dram_pj,
+        energy_breakdown_by_category=energy_by_category,
         opcode_histogram=histogram,
         stage_cycle_breakdown=stage_breakdown,
         instruction_reports=instruction_reports,

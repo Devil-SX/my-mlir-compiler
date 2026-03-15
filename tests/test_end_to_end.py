@@ -59,6 +59,13 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
     compute_insts = [i for i in artifacts.instructions if i.macs > 0]
     assert all(i.data_reuse_factor >= 1.0 for i in compute_insts)
     assert all(i.arithmetic_intensity >= 0.0 for i in compute_insts)
+    # Bus contention model validation
+    assert metrics.total_contention_cycles >= 0
+    assert metrics.total_sram_bank_conflicts >= 0
+    assert 0.0 <= metrics.dram_bandwidth_utilization <= 1.0
+    for inst in artifacts.instructions:
+        assert inst.contention_cycles >= 0
+        assert inst.sram_bank_conflicts >= 0
     assert artifacts.summary["unknown_shape_outputs"] == 0
     assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
     assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)

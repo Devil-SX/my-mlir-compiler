@@ -81,6 +81,8 @@ class IsaInstruction:
     energy_dram_pj: float = 0.0
     energy_total_pj: float = 0.0
     stall_cycles: int = 0
+    contention_cycles: int = 0
+    sram_bank_conflicts: int = 0
     pipeline_start_cycle: int = 0
     pipeline_end_cycle: int = 0
     micro_op_index: int = 0

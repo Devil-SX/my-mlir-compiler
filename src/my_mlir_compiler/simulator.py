@@ -37,6 +37,9 @@ class SimulationMetrics:
     pipeline_efficiency: float
     average_data_reuse_factor: float
     overall_arithmetic_intensity: float
+    total_contention_cycles: int
+    total_sram_bank_conflicts: int
+    dram_bandwidth_utilization: float
     opcode_histogram: dict[str, int]
     stage_cycle_breakdown: dict[str, int]
     instruction_reports: list[dict[str, object]] = field(default_factory=list)
@@ -105,17 +108,25 @@ def simulate_trace(
     energy_by_category: dict[str, float] = {}
     total_stall_cycles = 0
     total_bubble_cycles = 0
+    total_contention_cycles = 0
+    total_sram_bank_conflicts = 0
+    total_dram_busy_cycles = 0
 
     # Pipeline stage "available-at" cycle trackers.
-    # Each hardware unit can start a new task only after its current one finishes.
     pipe_dispatch_ready = 0
     pipe_dma_read_ready = 0
     pipe_dma_write_ready = 0
     pipe_sram_ready = 0
     pipe_compute_ready = 0
 
+    # Shared resource trackers for contention modeling.
+    # DRAM port: tracks when the shared DRAM channel is free.
+    dram_port_ready = 0
+    # SRAM bus: tracks when the shared SRAM bus is free for DMA access.
+    # (Compute unit has its own SRAM port, but DMA shares the bus.)
+    sram_bus_ready = 0
+
     # Scoreboard: maps tensor name → cycle when that tensor is available.
-    # Used to detect RAW (Read-After-Write) hazards.
     scoreboard: OrderedDict[str, int] = OrderedDict()
 
     for instruction in instructions:
@@ -177,47 +188,95 @@ def simulate_trace(
             )
         compute_cycles, lane_utilization = _compute_stage_cycles(instruction, config)
 
+        # --- SRAM bank conflict modeling ---
+        # When both compute and DMA access SRAM concurrently, bank conflicts
+        # can arise. Model this as reduced effective SRAM bandwidth.
+        bank_conflicts = 0
+        contention_extra = 0
+        if sram_cycles > 0 and compute_cycles > 0:
+            # Compute and DMA both want SRAM — bandwidth is reduced.
+            original_sram = sram_cycles
+            sram_cycles = max(sram_cycles, int(sram_cycles / max(0.01, config.sram_contention_factor)))
+            contention_extra += sram_cycles - original_sram
+
+            # Estimate bank conflicts: when access pattern isn't spread across
+            # all banks evenly, some lanes must wait.
+            # Heuristic: conflict probability based on access-to-bank ratio.
+            total_accesses = (sram_read + sram_write) // max(1, config.sram_bank_width_bytes)
+            if total_accesses > config.sram_banks:
+                conflict_probability = 1.0 - (config.sram_banks / total_accesses)
+                bank_conflicts = int(conflict_probability * sram_cycles * 0.3)
+                sram_cycles += bank_conflicts
+                contention_extra += bank_conflicts
+
+        # --- DRAM port contention ---
+        # If both DMA read and write need the DRAM port, they must share it.
+        dram_contention = 0
+        if dram_read_cycles > 0 and dram_write_cycles > 0:
+            if config.dram_ports < 2:
+                # Single-port: reads and writes serialize with arbitration overhead.
+                overlap_penalty = int(
+                    min(dram_read_cycles, dram_write_cycles)
+                    * (1.0 - config.dram_rw_overlap_efficiency)
+                )
+                dram_contention = overlap_penalty + config.bus_arbitration_cycles
+                contention_extra += dram_contention
+
+        total_contention_cycles += contention_extra
+        total_sram_bank_conflicts += bank_conflicts
+
         dispatch_cycles = config.dispatch_cycles
 
         # --- Pipeline scheduling with data dependency ---
-        # Check RAW hazards: find the latest "ready" cycle among all input tensors.
         dep_ready_cycle = 0
         for input_name in instruction.inputs:
             if input_name in scoreboard:
                 dep_ready_cycle = max(dep_ready_cycle, scoreboard[input_name])
 
-        # Dispatch cannot start until: dispatch unit free AND data dependencies met.
         dispatch_start = max(pipe_dispatch_ready, dep_ready_cycle)
 
-        # If we had to wait for a dependency, that's a stall.
         stall = 0
         if dep_ready_cycle > pipe_dispatch_ready:
             stall = dep_ready_cycle - pipe_dispatch_ready
-            # Additional penalty for RAW hazard pipeline flush.
             stall += config.raw_hazard_penalty_cycles
         total_stall_cycles += stall
 
         dispatch_end = dispatch_start + stall + dispatch_cycles
         pipe_dispatch_ready = dispatch_end
 
-        # Memory stages can overlap each other but must wait for dispatch.
+        # --- DRAM port-aware scheduling ---
+        # DMA read and write must also wait for the shared DRAM port.
         dma_read_start = max(dispatch_end, pipe_dma_read_ready)
+        if dram_read_cycles > 0:
+            dma_read_start = max(dma_read_start, dram_port_ready)
         dma_read_end = dma_read_start + dram_read_cycles
         pipe_dma_read_ready = dma_read_end
+        if dram_read_cycles > 0:
+            dram_port_ready = dma_read_end
 
         dma_write_start = max(dispatch_end, pipe_dma_write_ready)
+        if dram_write_cycles > 0:
+            dma_write_start = max(dma_write_start, dram_port_ready)
+            dma_write_start += dram_contention  # port arbitration delay
         dma_write_end = dma_write_start + dram_write_cycles
         pipe_dma_write_ready = dma_write_end
+        if dram_write_cycles > 0:
+            dram_port_ready = dma_write_end
 
-        sram_start = max(dispatch_end, pipe_sram_ready)
+        # SRAM bus contention: DMA SRAM access must wait for bus.
+        sram_start = max(dispatch_end, pipe_sram_ready, sram_bus_ready)
         sram_end = sram_start + sram_cycles
         pipe_sram_ready = sram_end
+        if sram_cycles > 0:
+            sram_bus_ready = sram_end
+
+        # Track total DRAM busy time for utilization.
+        total_dram_busy_cycles += dram_read_cycles + dram_write_cycles
 
         # Compute must wait for all memory to finish AND compute unit to be free.
         mem_done = max(dma_read_end, dma_write_end, sram_end)
         compute_start = max(mem_done, pipe_compute_ready)
 
-        # Bubble: cycles the compute unit sits idle waiting for memory.
         bubble = max(0, compute_start - pipe_compute_ready)
         total_bubble_cycles += bubble
 
@@ -263,6 +322,8 @@ def simulate_trace(
         instruction.cache_hit_rate = local_hit_rate
         instruction.lane_utilization = lane_utilization
         instruction.stall_cycles = stall
+        instruction.contention_cycles = contention_extra
+        instruction.sram_bank_conflicts = bank_conflicts
         instruction.pipeline_start_cycle = dispatch_start
         instruction.pipeline_end_cycle = compute_end
 
@@ -281,6 +342,8 @@ def simulate_trace(
                 "latency_cycles": op_cycles,
                 "dispatch_cycles": dispatch_cycles,
                 "stall_cycles": stall,
+                "contention_cycles": contention_extra,
+                "sram_bank_conflicts": bank_conflicts,
                 "bubble_cycles": bubble,
                 "dram_read_cycles": dram_read_cycles,
                 "dram_write_cycles": dram_write_cycles,
@@ -350,6 +413,11 @@ def simulate_trace(
         pipeline_efficiency=pipeline_efficiency,
         average_data_reuse_factor=avg_reuse,
         overall_arithmetic_intensity=overall_ai,
+        total_contention_cycles=total_contention_cycles,
+        total_sram_bank_conflicts=total_sram_bank_conflicts,
+        dram_bandwidth_utilization=(
+            total_dram_busy_cycles / total_cycles if total_cycles > 0 else 0.0
+        ),
         opcode_histogram=histogram,
         stage_cycle_breakdown=stage_breakdown,
         instruction_reports=instruction_reports,

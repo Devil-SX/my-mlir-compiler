@@ -82,3 +82,18 @@ class HardwareConfig:
     pipeline_depth: int = 5             # number of pipeline stages
     raw_hazard_penalty_cycles: int = 4  # extra stall when RAW detected
     scoreboard_entries: int = 16        # max in-flight instructions tracked
+
+    # --- Bus contention and SRAM bank model ---
+    # Real hardware has shared memory buses and banked SRAM. Concurrent
+    # access to the same resources causes serialization delays.
+    sram_banks: int = 16                # number of SRAM banks
+    sram_bank_width_bytes: int = 16     # bytes per bank per cycle
+    dram_ports: int = 1                 # number of independent DRAM channels
+    bus_arbitration_cycles: int = 2     # overhead per arbitration event
+    # When DMA and compute both access SRAM in the same cycle window,
+    # the effective bandwidth is reduced by this factor (1.0 = no penalty).
+    sram_contention_factor: float = 0.7
+    # When DMA read and DMA write both need the DRAM port simultaneously,
+    # they must be serialized. This factor models the overlap efficiency
+    # (0.5 = fully serialized, 1.0 = fully parallel with 2 ports).
+    dram_rw_overlap_efficiency: float = 0.5

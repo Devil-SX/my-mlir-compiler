@@ -7,7 +7,7 @@ from typing import Any
 import json
 
 from .config import HardwareConfig
-from .ir_types import IsaInstruction, MlirOpRecord, dtype_nbytes
+from .ir_types import IsaInstruction, MlirOpRecord, dtype_category, dtype_nbytes
 from .mlir_support import ensure_mlir_importable
 
 
@@ -544,11 +544,15 @@ def _compute_reuse_hit_rate(
         spatial, cout, cin, kh, kw = tile_shape
         tile_indices = attributes.get("tile_indices", {})
 
-        # Input activation reuse: same spatial tile is read for each cout_tile.
-        # If we have C output channel tiles, input is reused C times.
-        input_tile_bytes = spatial * cin * kh * kw * 4  # approximate FP32
-        weight_tile_bytes = cout * cin * kh * kw * 4
-        output_tile_bytes = spatial * cout * 4
+        # Use actual byte size from working set to infer element size,
+        # rather than hardcoding FP32. This gives correct results for
+        # INT8/FP16 quantized models.
+        total_elements = max(1, spatial * cin * kh * kw + cout * cin * kh * kw + spatial * cout)
+        elem_bytes = max(1, (bytes_read + bytes_written) // total_elements) if total_elements > 0 else 4
+
+        input_tile_bytes = spatial * cin * kh * kw * elem_bytes
+        weight_tile_bytes = cout * cin * kh * kw * elem_bytes
+        output_tile_bytes = spatial * cout * elem_bytes
 
         # The tile fits in SRAM? If so, high hit rate.
         total_tile = input_tile_bytes + weight_tile_bytes + output_tile_bytes
@@ -571,17 +575,17 @@ def _compute_reuse_hit_rate(
         return hit_rate, reuse_factor, ai
 
     if tile_shape and category == "compute.matmul":
-        # tile_shape is not set for matmul tiles in the same way, but we can
-        # derive reuse from the shapes. For tiled matmul: A[m,k] * B[k,n] = C[m,n]
-        # A is reused n_tiles times, B is reused m_tiles times.
         if len(tile_shape) >= 3:
             m, n, k = tile_shape[:3]
         else:
             m = n = k = 1
 
-        tile_a = m * k * 4
-        tile_b = k * n * 4
-        tile_c = m * n * 4
+        total_elements = max(1, m * k + k * n + m * n)
+        elem_bytes = max(1, (bytes_read + bytes_written) // total_elements) if total_elements > 0 else 4
+
+        tile_a = m * k * elem_bytes
+        tile_b = k * n * elem_bytes
+        tile_c = m * n * elem_bytes
         total_tile = tile_a + tile_b + tile_c
         fits_in_sram = total_tile <= config.sram_capacity_bytes
 
@@ -625,6 +629,30 @@ def _compute_reuse_hit_rate(
     return hit_rate, reuse_factor, ai
 
 
+def _dtype_multipliers(
+    input_dtypes: list[str], config: HardwareConfig
+) -> tuple[float, float]:
+    """Return (throughput_multiplier, energy_per_mac_pj) based on operand dtypes.
+
+    The compute precision is determined by the narrowest input dtype,
+    reflecting how real hardware selects the ALU datapath width.
+    """
+    energy_map = {
+        "int8": (config.quant_throughput_int8, config.energy_mac_int8_pj),
+        "fp16": (config.quant_throughput_fp16, config.energy_mac_fp16_pj),
+        "bf16": (config.quant_throughput_bf16, config.energy_mac_bf16_pj),
+        "fp32": (config.quant_throughput_fp32, config.energy_mac_fp32_pj),
+        "fp64": (config.quant_throughput_fp64, config.energy_mac_fp32_pj * 2.0),
+    }
+    if not input_dtypes:
+        return 1.0, config.energy_mac_fp32_pj
+
+    # Use narrowest dtype (smallest nbytes) — that's the compute precision.
+    narrowest = min(input_dtypes, key=lambda dt: dtype_nbytes(dt))
+    cat = dtype_category(narrowest)
+    return energy_map.get(cat, (1.0, config.energy_mac_fp32_pj))
+
+
 def _make_instruction(
     *,
     opcode: str,
@@ -648,7 +676,11 @@ def _make_instruction(
 
     # Apply operator-specific throughput scaling.
     tp_factor = _throughput_factor(source_op_type, config)
-    effective_peak = peak_macs_per_cycle * tp_factor
+
+    # Apply quantization throughput multiplier based on operand precision.
+    # INT8 ops get 4x throughput, FP16/BF16 get 2x, FP32 is baseline.
+    quant_mult, _ = _dtype_multipliers(input_dtypes, config)
+    effective_peak = peak_macs_per_cycle * tp_factor * quant_mult
     compute_cycles = ceil(macs / effective_peak) if macs and effective_peak > 0 else 0
     lane_utilization = 0.0
     if compute_cycles > 0:
@@ -700,9 +732,8 @@ def _make_instruction(
     latency_cycles = config.dispatch_cycles + memory_cycles + compute_cycles
 
     # --- Energy estimation (pJ) ---
-    # Select per-MAC energy based on dtype (INT8 is much cheaper than FP32).
-    is_int8 = any(dt in ("i8", "int8", "u8", "uint8") for dt in input_dtypes)
-    mac_energy = config.energy_mac_int8_pj if is_int8 else config.energy_mac_pj
+    # Select per-MAC energy based on operand dtype precision.
+    _, mac_energy = _dtype_multipliers(input_dtypes, config)
     energy_compute_pj = macs * mac_energy
     energy_sram_pj = (
         sram_bytes_read * config.energy_sram_read_pj_per_byte

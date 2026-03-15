@@ -97,10 +97,26 @@ def dtype_nbytes(dtype: str) -> int:
     normalized = dtype.lower()
     if normalized in {"float", "float32", "f32", "int32", "i32"}:
         return 4
-    if normalized in {"float16", "f16", "int16", "i16"}:
+    if normalized in {"float16", "f16", "int16", "i16", "bfloat16", "bf16"}:
         return 2
     if normalized in {"int8", "i8", "uint8", "u8", "bool"}:
         return 1
-    if normalized in {"int64", "i64"}:
+    if normalized in {"int64", "i64", "float64", "f64"}:
         return 8
     return 4
+
+
+def dtype_category(dtype: str) -> str:
+    """Classify dtype into a precision category for cost modeling."""
+    normalized = dtype.lower()
+    if normalized in {"int8", "i8", "uint8", "u8"}:
+        return "int8"
+    if normalized in {"float16", "f16", "int16", "i16"}:
+        return "fp16"
+    if normalized in {"bfloat16", "bf16"}:
+        return "bf16"
+    if normalized in {"float", "float32", "f32", "int32", "i32"}:
+        return "fp32"
+    if normalized in {"float64", "f64", "int64", "i64"}:
+        return "fp64"
+    return "fp32"

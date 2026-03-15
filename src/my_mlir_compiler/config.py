@@ -51,13 +51,27 @@ class HardwareConfig:
     max_search_candidates: int = 24
 
     # --- Energy model (pJ per operation, based on 45nm Horowitz 2014) ---
-    energy_mac_pj: float = 3.7          # pJ per FP32 MAC
-    energy_mac_int8_pj: float = 0.2     # pJ per INT8 MAC
+    energy_mac_fp32_pj: float = 3.7     # pJ per FP32 MAC
+    energy_mac_fp16_pj: float = 1.1     # pJ per FP16 MAC (~3.4x cheaper)
+    energy_mac_bf16_pj: float = 1.1     # pJ per BF16 MAC (same as FP16)
+    energy_mac_int8_pj: float = 0.2     # pJ per INT8 MAC (~18x cheaper)
+    energy_mac_pj: float = 3.7          # alias for fp32 (backward compat)
     energy_sram_read_pj_per_byte: float = 5.0   # pJ per byte SRAM read
     energy_sram_write_pj_per_byte: float = 5.0  # pJ per byte SRAM write
     energy_dram_read_pj_per_byte: float = 200.0  # pJ per byte DRAM read
     energy_dram_write_pj_per_byte: float = 200.0 # pJ per byte DRAM write
     energy_dispatch_pj: float = 10.0    # pJ per instruction dispatch
+
+    # --- Quantization throughput multipliers ---
+    # On real NPUs/GPUs, lower-precision ops achieve higher throughput
+    # because the ALUs can pack more operations per cycle.
+    # These multiply the base peak MACs/cycle for each precision.
+    # Reference: NVIDIA A100 INT8=2x FP16, FP16=2x FP32; Google TPUv4 INT8=2x BF16.
+    quant_throughput_fp32: float = 1.0   # baseline
+    quant_throughput_fp16: float = 2.0   # 2x FP32 (packed 16-bit ALUs)
+    quant_throughput_bf16: float = 2.0   # 2x FP32 (same as FP16 on most HW)
+    quant_throughput_int8: float = 4.0   # 4x FP32 (8-bit systolic array)
+    quant_throughput_fp64: float = 0.5   # 0.5x FP32 (double-width ALU)
 
     # --- Operator throughput scaling (relative to peak MACs/cycle) ---
     # Values < 1.0 mean the functional unit runs slower for that op.

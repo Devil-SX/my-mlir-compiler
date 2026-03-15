@@ -1,5 +1,6 @@
-from my_mlir_compiler.compiler import _broadcast_shapes, _compute_reuse_hit_rate, _elementwise_macs, _resolve_reshape_shape
+from my_mlir_compiler.compiler import _broadcast_shapes, _compute_reuse_hit_rate, _dtype_multipliers, _elementwise_macs, _make_instruction, _resolve_reshape_shape
 from my_mlir_compiler.config import HardwareConfig
+from my_mlir_compiler.ir_types import dtype_category
 
 
 def test_elementwise_macs_counts_all_outputs() -> None:
@@ -56,3 +57,62 @@ def test_reuse_analysis_large_working_set_degrades() -> None:
         attributes={},
     )
     assert hr < 0.1, f"Expected low hit rate for oversized working set, got {hr}"
+
+
+def test_dtype_category_classification() -> None:
+    assert dtype_category("f32") == "fp32"
+    assert dtype_category("float16") == "fp16"
+    assert dtype_category("bf16") == "bf16"
+    assert dtype_category("int8") == "int8"
+    assert dtype_category("i8") == "int8"
+    assert dtype_category("float64") == "fp64"
+
+
+def test_int8_throughput_4x_fp32() -> None:
+    config = HardwareConfig()
+    fp32_mult, fp32_energy = _dtype_multipliers(["f32", "f32"], config)
+    int8_mult, int8_energy = _dtype_multipliers(["i8", "i8"], config)
+
+    assert int8_mult == 4.0 * fp32_mult, "INT8 should have 4x throughput vs FP32"
+    assert int8_energy < fp32_energy, "INT8 MAC should be cheaper than FP32"
+
+
+def test_fp16_throughput_2x_fp32() -> None:
+    config = HardwareConfig()
+    fp32_mult, fp32_energy = _dtype_multipliers(["f32"], config)
+    fp16_mult, fp16_energy = _dtype_multipliers(["f16", "f16"], config)
+
+    assert fp16_mult == 2.0 * fp32_mult, "FP16 should have 2x throughput vs FP32"
+    assert fp16_energy < fp32_energy, "FP16 MAC should be cheaper than FP32"
+
+
+def test_quantized_instruction_fewer_compute_cycles() -> None:
+    config = HardwareConfig()
+    macs = 1024 * 1024  # 1M MACs
+
+    fp32_inst = _make_instruction(
+        opcode="MATMUL_TILE", node_name="test", source_op_type="MatMul",
+        block_name="test", inputs=["a", "b"], outputs=["c"],
+        input_shapes=[[1024, 1024], [1024, 1024]], output_shapes=[[1024, 1024]],
+        input_dtypes=["f32", "f32"], output_dtypes=["f32"],
+        bytes_read=1024*1024*4*2, bytes_written=1024*1024*4,
+        macs=macs, category="compute.matmul", config=config,
+    )
+    int8_inst = _make_instruction(
+        opcode="MATMUL_TILE", node_name="test", source_op_type="MatMul",
+        block_name="test", inputs=["a", "b"], outputs=["c"],
+        input_shapes=[[1024, 1024], [1024, 1024]], output_shapes=[[1024, 1024]],
+        input_dtypes=["i8", "i8"], output_dtypes=["i8"],
+        bytes_read=1024*1024*1*2, bytes_written=1024*1024*1,
+        macs=macs, category="compute.matmul", config=config,
+    )
+
+    # INT8 should have ~4x fewer compute cycles for same MACs
+    assert int8_inst.compute_cycles < fp32_inst.compute_cycles
+    assert fp32_inst.compute_cycles >= 4 * int8_inst.compute_cycles - 1  # allow rounding
+
+    # INT8 should use less energy
+    assert int8_inst.energy_compute_pj < fp32_inst.energy_compute_pj
+
+    # INT8 should transfer fewer bytes (1 byte vs 4 bytes per element)
+    assert int8_inst.bytes_read < fp32_inst.bytes_read

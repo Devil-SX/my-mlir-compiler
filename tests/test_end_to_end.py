@@ -44,6 +44,14 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
     assert metrics.energy_dram_pj >= 0
     assert abs(metrics.total_energy_pj - (metrics.energy_compute_pj + metrics.energy_sram_pj + metrics.energy_dram_pj + len(artifacts.instructions) * 10.0)) < 1.0
     assert len(metrics.energy_breakdown_by_category) > 0
+    # Pipeline model validation
+    assert metrics.total_stall_cycles >= 0
+    assert metrics.total_bubble_cycles >= 0
+    assert 0.0 <= metrics.pipeline_efficiency <= 1.0
+    # Verify instructions have pipeline timing
+    for inst in artifacts.instructions:
+        assert inst.pipeline_end_cycle >= inst.pipeline_start_cycle
+        assert inst.stall_cycles >= 0
     assert artifacts.summary["unknown_shape_outputs"] == 0
     assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
     assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)
@@ -54,4 +62,4 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
         for event in trace["traceEvents"]
         if event.get("ph") == "M" and event.get("name") == "thread_name"
     }
-    assert thread_names == {"Dispatch", "DMA Read", "DMA Write", "SRAM", "Compute", "Blocks"}
+    assert thread_names == {"Dispatch", "Stall", "DMA Read", "DMA Write", "SRAM", "Compute", "Blocks"}

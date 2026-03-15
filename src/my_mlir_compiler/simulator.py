@@ -32,6 +32,9 @@ class SimulationMetrics:
     energy_sram_pj: float
     energy_dram_pj: float
     energy_breakdown_by_category: dict[str, float]
+    total_stall_cycles: int
+    total_bubble_cycles: int
+    pipeline_efficiency: float
     opcode_histogram: dict[str, int]
     stage_cycle_breakdown: dict[str, int]
     instruction_reports: list[dict[str, object]] = field(default_factory=list)
@@ -98,6 +101,20 @@ def simulate_trace(
     energy_sram_pj = 0.0
     energy_dram_pj = 0.0
     energy_by_category: dict[str, float] = {}
+    total_stall_cycles = 0
+    total_bubble_cycles = 0
+
+    # Pipeline stage "available-at" cycle trackers.
+    # Each hardware unit can start a new task only after its current one finishes.
+    pipe_dispatch_ready = 0
+    pipe_dma_read_ready = 0
+    pipe_dma_write_ready = 0
+    pipe_sram_ready = 0
+    pipe_compute_ready = 0
+
+    # Scoreboard: maps tensor name → cycle when that tensor is available.
+    # Used to detect RAW (Read-After-Write) hazards.
+    scoreboard: OrderedDict[str, int] = OrderedDict()
 
     for instruction in instructions:
         histogram[instruction.opcode] = histogram.get(instruction.opcode, 0) + 1
@@ -159,8 +176,61 @@ def simulate_trace(
         compute_cycles, lane_utilization = _compute_stage_cycles(instruction, config)
 
         dispatch_cycles = config.dispatch_cycles
-        op_cycles = dispatch_cycles + dram_read_cycles + dram_write_cycles + sram_cycles + compute_cycles
-        total_cycles += op_cycles
+
+        # --- Pipeline scheduling with data dependency ---
+        # Check RAW hazards: find the latest "ready" cycle among all input tensors.
+        dep_ready_cycle = 0
+        for input_name in instruction.inputs:
+            if input_name in scoreboard:
+                dep_ready_cycle = max(dep_ready_cycle, scoreboard[input_name])
+
+        # Dispatch cannot start until: dispatch unit free AND data dependencies met.
+        dispatch_start = max(pipe_dispatch_ready, dep_ready_cycle)
+
+        # If we had to wait for a dependency, that's a stall.
+        stall = 0
+        if dep_ready_cycle > pipe_dispatch_ready:
+            stall = dep_ready_cycle - pipe_dispatch_ready
+            # Additional penalty for RAW hazard pipeline flush.
+            stall += config.raw_hazard_penalty_cycles
+        total_stall_cycles += stall
+
+        dispatch_end = dispatch_start + stall + dispatch_cycles
+        pipe_dispatch_ready = dispatch_end
+
+        # Memory stages can overlap each other but must wait for dispatch.
+        dma_read_start = max(dispatch_end, pipe_dma_read_ready)
+        dma_read_end = dma_read_start + dram_read_cycles
+        pipe_dma_read_ready = dma_read_end
+
+        dma_write_start = max(dispatch_end, pipe_dma_write_ready)
+        dma_write_end = dma_write_start + dram_write_cycles
+        pipe_dma_write_ready = dma_write_end
+
+        sram_start = max(dispatch_end, pipe_sram_ready)
+        sram_end = sram_start + sram_cycles
+        pipe_sram_ready = sram_end
+
+        # Compute must wait for all memory to finish AND compute unit to be free.
+        mem_done = max(dma_read_end, dma_write_end, sram_end)
+        compute_start = max(mem_done, pipe_compute_ready)
+
+        # Bubble: cycles the compute unit sits idle waiting for memory.
+        bubble = max(0, compute_start - pipe_compute_ready)
+        total_bubble_cycles += bubble
+
+        compute_end = compute_start + compute_cycles
+        pipe_compute_ready = compute_end
+
+        # Update scoreboard: output tensors available when compute finishes.
+        for output_name in instruction.outputs:
+            scoreboard[output_name] = compute_end
+            # Evict oldest entries when scoreboard is full.
+            while len(scoreboard) > config.scoreboard_entries:
+                scoreboard.popitem(last=False)
+
+        # Total latency for this instruction (wall time from dispatch start to compute end).
+        op_cycles = compute_end - dispatch_start
 
         total_dram_bytes_read += dram_read
         total_dram_bytes_written += dram_write
@@ -173,7 +243,7 @@ def simulate_trace(
         local_hit_rate = local_hit_count / local_accesses if local_accesses else 0.0
         total_cache_hit_rate += local_hit_rate
 
-        stage_breakdown["dispatch"] += dispatch_cycles
+        stage_breakdown["dispatch"] += dispatch_cycles + stall
         stage_breakdown["dma_read"] += dram_read_cycles
         stage_breakdown["dma_write"] += dram_write_cycles
         stage_breakdown["sram"] += sram_cycles
@@ -190,6 +260,9 @@ def simulate_trace(
         instruction.dram_bytes_written = dram_write
         instruction.cache_hit_rate = local_hit_rate
         instruction.lane_utilization = lane_utilization
+        instruction.stall_cycles = stall
+        instruction.pipeline_start_cycle = dispatch_start
+        instruction.pipeline_end_cycle = compute_end
 
         # Accumulate energy from the compiler-computed per-instruction estimates.
         total_energy_pj += instruction.energy_total_pj
@@ -205,10 +278,14 @@ def simulate_trace(
                 "opcode": instruction.opcode,
                 "latency_cycles": op_cycles,
                 "dispatch_cycles": dispatch_cycles,
+                "stall_cycles": stall,
+                "bubble_cycles": bubble,
                 "dram_read_cycles": dram_read_cycles,
                 "dram_write_cycles": dram_write_cycles,
                 "sram_cycles": sram_cycles,
                 "compute_cycles": compute_cycles,
+                "pipeline_start": dispatch_start,
+                "pipeline_end": compute_end,
                 "dram_bytes_read": dram_read,
                 "dram_bytes_written": dram_write,
                 "sram_bytes_read": sram_read,
@@ -222,6 +299,13 @@ def simulate_trace(
                 "throughput_factor": instruction.throughput_factor,
             }
         )
+
+    # Total wall-clock cycles = last compute end (pipeline-aware).
+    total_cycles = pipe_compute_ready
+
+    # Compute pipeline efficiency: ratio of useful compute cycles to total wall time.
+    total_useful_compute = stage_breakdown["compute"]
+    pipeline_efficiency = total_useful_compute / total_cycles if total_cycles > 0 else 0.0
 
     metrics = SimulationMetrics(
         instruction_count=len(instructions),
@@ -248,6 +332,9 @@ def simulate_trace(
         energy_sram_pj=energy_sram_pj,
         energy_dram_pj=energy_dram_pj,
         energy_breakdown_by_category=energy_by_category,
+        total_stall_cycles=total_stall_cycles,
+        total_bubble_cycles=total_bubble_cycles,
+        pipeline_efficiency=pipeline_efficiency,
         opcode_histogram=histogram,
         stage_cycle_breakdown=stage_breakdown,
         instruction_reports=instruction_reports,

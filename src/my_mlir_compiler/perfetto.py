@@ -9,6 +9,7 @@ from .ir_types import IsaInstruction
 
 TRACKS = [
     ("dispatch", 1, "Dispatch"),
+    ("stall", 7, "Stall"),
     ("dma_read", 2, "DMA Read"),
     ("dma_write", 3, "DMA Write"),
     ("sram", 4, "SRAM"),
@@ -27,6 +28,7 @@ CATEGORY_COLORS = {
 
 STAGE_COLORS = {
     "dispatch": "light_memory_dump",
+    "stall": "terrible",
     "dma_read": "bad",
     "dma_write": "terrible",
     "sram": "olive",
@@ -40,12 +42,12 @@ def _cycles_to_us(cycles: int, clock_hz: int) -> float:
 
 
 def _stage_durations(instruction: IsaInstruction) -> dict[str, int]:
-    dispatch_cycles = max(
-        0,
-        instruction.latency_cycles - instruction.memory_cycles - instruction.compute_cycles,
-    )
+    stall_cycles = max(0, getattr(instruction, "stall_cycles", 0))
+    total_known = instruction.memory_cycles + instruction.compute_cycles + stall_cycles
+    dispatch_cycles = max(0, instruction.latency_cycles - total_known)
     return {
         "dispatch": dispatch_cycles,
+        "stall": stall_cycles,
         "dma_read": max(0, instruction.dram_read_cycles),
         "dma_write": max(0, instruction.dram_write_cycles),
         "sram": max(0, instruction.memory_cycles - instruction.dram_read_cycles - instruction.dram_write_cycles),
@@ -82,17 +84,24 @@ def export_perfetto_trace(
         dispatch_end = dispatch_start + dispatch_dur_us
         available_us["dispatch"] = dispatch_end
 
-        dma_read_start = max(dispatch_end, available_us["dma_read"])
+        stall_start = dispatch_end
+        stall_dur_us = _cycles_to_us(durations["stall"], clock_hz)
+        stall_end = stall_start + stall_dur_us
+        available_us["stall"] = stall_end
+
+        after_dispatch = stall_end  # memory stages wait for stall to finish
+
+        dma_read_start = max(after_dispatch, available_us["dma_read"])
         dma_read_dur_us = _cycles_to_us(durations["dma_read"], clock_hz)
         dma_read_end = dma_read_start + dma_read_dur_us
         available_us["dma_read"] = dma_read_end
 
-        dma_write_start = max(dispatch_end, available_us["dma_write"])
+        dma_write_start = max(after_dispatch, available_us["dma_write"])
         dma_write_dur_us = _cycles_to_us(durations["dma_write"], clock_hz)
         dma_write_end = dma_write_start + dma_write_dur_us
         available_us["dma_write"] = dma_write_end
 
-        sram_start = max(dispatch_end, available_us["sram"])
+        sram_start = max(after_dispatch, available_us["sram"])
         sram_dur_us = _cycles_to_us(durations["sram"], clock_hz)
         sram_end = sram_start + sram_dur_us
         available_us["sram"] = sram_end
@@ -104,6 +113,7 @@ def export_perfetto_trace(
 
         stage_times = {
             "dispatch": (dispatch_start, dispatch_dur_us),
+            "stall": (stall_start, stall_dur_us),
             "dma_read": (dma_read_start, dma_read_dur_us),
             "dma_write": (dma_write_start, dma_write_dur_us),
             "sram": (sram_start, sram_dur_us),
@@ -111,7 +121,7 @@ def export_perfetto_trace(
         }
 
         category_color = CATEGORY_COLORS.get(instruction.category, "generic_work")
-        for stage_name in ("dispatch", "dma_read", "dma_write", "sram", "compute"):
+        for stage_name in ("dispatch", "stall", "dma_read", "dma_write", "sram", "compute"):
             start_us, dur_us = stage_times[stage_name]
             if dur_us <= 0:
                 continue
@@ -135,11 +145,12 @@ def export_perfetto_trace(
                 "energy_sram_pj": instruction.energy_sram_pj,
                 "energy_dram_pj": instruction.energy_dram_pj,
             }
-            if stage_name == "dispatch":
+            if stage_name in ("dispatch", "stall"):
                 args = {
                     "node_name": instruction.node_name,
                     "opcode": instruction.opcode,
                     "source_op_type": instruction.source_op_type,
+                    "stall_cycles": getattr(instruction, "stall_cycles", 0),
                 }
             events.append(
                 {

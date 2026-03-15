@@ -72,3 +72,13 @@ class HardwareConfig:
     throughput_transcendental: float = 0.125  # Erf/Sqrt/Pow: special function unit
     throughput_reduce: float = 0.5      # tree reduction, ~2x slower
     throughput_pool: float = 0.75       # simple accumulate, slightly below peak
+
+    # --- Pipeline model ---
+    # The hardware pipeline has independent units that can overlap:
+    #   dispatch → {DMA read, DMA write, SRAM} → compute
+    # An instruction's compute cannot start until its memory stages finish.
+    # A new instruction can begin dispatch while the previous is still in
+    # compute, but only if there is no data dependency (RAW hazard).
+    pipeline_depth: int = 5             # number of pipeline stages
+    raw_hazard_penalty_cycles: int = 4  # extra stall when RAW detected
+    scoreboard_entries: int = 16        # max in-flight instructions tracked

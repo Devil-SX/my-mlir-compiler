@@ -782,6 +782,86 @@ def _make_instruction(
     )
 
 
+def _estimate_tiled_cycles(
+    instructions: list[IsaInstruction],
+    double_buffer: bool,
+    config: HardwareConfig,
+) -> int:
+    """Estimate total cycles for a tiled instruction sequence.
+
+    Without double-buffering: sum of all instruction latencies (serial).
+
+    With double-buffering: DMA and compute overlap. For each group of
+    (DMA_LOAD, COMPUTE, DMA_STORE), the steady-state throughput is
+    determined by max(dma_time, compute_time) rather than their sum.
+
+    This models how real hardware with two SRAM buffers (A and B) can
+    load the next tile into buffer B while computing the current tile
+    from buffer A, then swap.
+    """
+    if not instructions:
+        return 0
+
+    if not double_buffer:
+        return sum(inst.latency_cycles for inst in instructions)
+
+    # Group instructions into tile triplets: (DMA_LOAD, COMPUTE, DMA_STORE).
+    # Each triplet represents one tile iteration.
+    groups: list[list[IsaInstruction]] = []
+    current_group: list[IsaInstruction] = []
+    for inst in instructions:
+        current_group.append(inst)
+        if inst.opcode == "DMA_STORE" or inst.attributes.get("kind") == "tile_commit":
+            groups.append(current_group)
+            current_group = []
+    if current_group:
+        groups.append(current_group)
+
+    if len(groups) <= 1:
+        # Single tile: no overlap opportunity.
+        return sum(inst.latency_cycles for inst in instructions)
+
+    # For each group, split into DMA and compute phases.
+    dma_times: list[int] = []
+    compute_times: list[int] = []
+    for group in groups:
+        dma = sum(inst.latency_cycles for inst in group if inst.opcode in ("DMA_LOAD", "DMA_STORE"))
+        comp = sum(inst.latency_cycles for inst in group if inst.opcode not in ("DMA_LOAD", "DMA_STORE"))
+        dma_times.append(dma)
+        compute_times.append(comp)
+
+    # Double-buffering schedule:
+    # Cycle 0: DMA_LOAD(tile_0) — prologue, no overlap yet
+    # Cycle 1..N-1: max(DMA(tile_i), Compute(tile_i-1)) — steady state
+    # Cycle N: Compute(tile_N-1) + DMA_STORE(tile_N-1) — epilogue
+    #
+    # Prologue: first tile's DMA_LOAD
+    prologue = 0
+    first_load = [inst for inst in groups[0] if inst.opcode == "DMA_LOAD"]
+    prologue = sum(inst.latency_cycles for inst in first_load)
+
+    # Steady state: for tiles 1..N-1, each takes max(dma, prev_compute)
+    steady_state = 0
+    for i in range(1, len(groups)):
+        steady_state += max(dma_times[i], compute_times[i - 1])
+
+    # Epilogue: last tile's compute + store
+    last_compute = compute_times[-1]
+    last_store = 0
+    last_stores = [inst for inst in groups[-1] if inst.opcode == "DMA_STORE"]
+    last_store = sum(inst.latency_cycles for inst in last_stores)
+    epilogue = last_compute + last_store
+
+    # Add dispatch overhead (not overlapped).
+    dispatch_total = sum(
+        config.dispatch_cycles for inst in instructions
+        if inst.opcode not in ("DMA_LOAD", "DMA_STORE")
+    )
+
+    total = prologue + steady_state + epilogue
+    return max(1, total)
+
+
 def _finalize_micro_ops(instructions: list[IsaInstruction]) -> list[IsaInstruction]:
     total = len(instructions)
     for index, instruction in enumerate(instructions):
@@ -975,9 +1055,10 @@ def _lower_matmul_family(op: MlirOpRecord, config: HardwareConfig) -> tuple[list
                             },
                         )
                     )
-        total_cycles = sum(item.latency_cycles for item in instructions)
-        if candidate["double_buffer"]:
-            total_cycles = max(1, int(total_cycles * 0.9))
+        total_cycles = _estimate_tiled_cycles(
+            instructions, candidate["double_buffer"], config,
+        )
+        # Loop order affects data locality — better orders reduce cache misses.
         if candidate["loop_order"] == "mnk":
             total_cycles = max(1, int(total_cycles * 0.97))
         elif candidate["loop_order"] == "mkn":
@@ -1121,9 +1202,9 @@ def _lower_conv(op: MlirOpRecord, config: HardwareConfig) -> tuple[list[IsaInstr
                             attributes={**attrs, "kind": "tile_commit"},
                         )
                     )
-        total_cycles = sum(item.latency_cycles for item in instructions)
-        if candidate["double_buffer"]:
-            total_cycles = max(1, int(total_cycles * 0.88))
+        total_cycles = _estimate_tiled_cycles(
+            instructions, candidate["double_buffer"], config,
+        )
         if best_score is None or total_cycles < best_score:
             best_score = total_cycles
             best_instructions = instructions

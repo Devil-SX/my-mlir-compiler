@@ -1,4 +1,4 @@
-from my_mlir_compiler.compiler import _broadcast_shapes, _compute_reuse_hit_rate, _dtype_multipliers, _elementwise_macs, _make_instruction, _resolve_reshape_shape
+from my_mlir_compiler.compiler import _broadcast_shapes, _compute_reuse_hit_rate, _dtype_multipliers, _elementwise_macs, _estimate_tiled_cycles, _make_instruction, _resolve_reshape_shape
 from my_mlir_compiler.config import HardwareConfig
 from my_mlir_compiler.ir_types import dtype_category
 
@@ -116,3 +116,47 @@ def test_quantized_instruction_fewer_compute_cycles() -> None:
 
     # INT8 should transfer fewer bytes (1 byte vs 4 bytes per element)
     assert int8_inst.bytes_read < fp32_inst.bytes_read
+
+
+def test_double_buffer_overlaps_dma_and_compute() -> None:
+    config = HardwareConfig()
+    # Build 3 tile groups: each is DMA_LOAD + COMPUTE + DMA_STORE
+    instructions = []
+    for i in range(3):
+        load = _make_instruction(
+            opcode="DMA_LOAD", node_name=f"tile_{i}", source_op_type="Conv",
+            block_name="test", inputs=["x"], outputs=[f"buf_{i}"],
+            input_shapes=[[64, 64]], output_shapes=[[64, 64]],
+            input_dtypes=["f32"], output_dtypes=["f32"],
+            bytes_read=64*64*4, bytes_written=64*64*4,
+            macs=0, category="dataflow", config=config,
+            attributes={"kind": "tile_prefetch"},
+        )
+        compute = _make_instruction(
+            opcode="CONV_TILE", node_name=f"tile_{i}", source_op_type="Conv",
+            block_name="test", inputs=["x", "w"], outputs=[f"out_{i}"],
+            input_shapes=[[64, 64], [64, 64]], output_shapes=[[64, 64]],
+            input_dtypes=["f32", "f32"], output_dtypes=["f32"],
+            bytes_read=64*64*4*2, bytes_written=64*64*4,
+            macs=64*64*64, category="compute.conv", config=config,
+            attributes={"tile_shape": [64, 64, 64, 1, 1]},
+        )
+        store = _make_instruction(
+            opcode="DMA_STORE", node_name=f"tile_{i}", source_op_type="Conv",
+            block_name="test", inputs=[f"out_{i}"], outputs=[f"out_{i}"],
+            input_shapes=[[64, 64]], output_shapes=[[64, 64]],
+            input_dtypes=["f32"], output_dtypes=["f32"],
+            bytes_read=64*64*4, bytes_written=64*64*4,
+            macs=0, category="dataflow", config=config,
+            attributes={"kind": "tile_commit"},
+        )
+        instructions.extend([load, compute, store])
+
+    serial = _estimate_tiled_cycles(instructions, double_buffer=False, config=config)
+    pipelined = _estimate_tiled_cycles(instructions, double_buffer=True, config=config)
+
+    # Double-buffered should be significantly faster than serial
+    assert pipelined < serial, f"Expected pipelined ({pipelined}) < serial ({serial})"
+    # With 3 tiles, savings should be meaningful (at least 20% faster)
+    speedup = serial / pipelined
+    assert speedup > 1.2, f"Expected speedup > 1.2, got {speedup:.2f}"

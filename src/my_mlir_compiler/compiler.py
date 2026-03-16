@@ -1507,6 +1507,192 @@ def _lower_elementwise(op: MlirOpRecord, config: HardwareConfig) -> tuple[list[I
     return _finalize_micro_ops(instructions), {"strategy": "elementwise_tiled", "tile_elems": tile_elems}
 
 
+def _apply_fusion_passes(op_records: list[MlirOpRecord]) -> tuple[list[MlirOpRecord], dict[str, list[str]]]:
+    """Apply operator fusion passes to reduce memory traffic.
+
+    Real DNN compilers fuse consecutive elementwise ops with their
+    producer to eliminate intermediate tensor materialization. The most
+    common patterns:
+
+    1. Conv + BN       → Conv (BN parameters folded into conv weights)
+    2. Conv + ReLU     → Conv with fused activation
+    3. Conv + BN + ReLU → Fully fused conv
+    4. MatMul + Add    → Fused matmul with bias
+
+    Fusion eliminates the intermediate tensor write-back to DRAM/SRAM,
+    which is the dominant cost for elementwise ops following large convs.
+
+    Returns (fused_ops, fusion_log) where fusion_log maps fused op names
+    to the list of original op names that were merged.
+    """
+    if not op_records:
+        return op_records, {}
+
+    # Build a map from tensor name → producer op index.
+    output_to_idx: dict[str, int] = {}
+    for idx, op in enumerate(op_records):
+        for out in op.outputs:
+            output_to_idx[out] = idx
+
+    # Build a map from tensor name → list of consumer op indices.
+    input_to_consumers: dict[str, list[int]] = {}
+    for idx, op in enumerate(op_records):
+        for inp in op.inputs:
+            input_to_consumers.setdefault(inp, []).append(idx)
+
+    fused: set[int] = set()  # indices of ops absorbed into a fusion
+    fusion_log: dict[str, list[str]] = {}
+    result: list[MlirOpRecord] = []
+
+    for idx, op in enumerate(op_records):
+        if idx in fused:
+            continue
+
+        # --- Pattern: Conv [+ BN] [+ ReLU] ---
+        if op.op_type == "Conv":
+            fused_names = [op.name]
+            current = op
+            fused_types = ["Conv"]
+
+            # Check for BN consumer
+            bn_idx = _find_single_consumer(current, input_to_consumers, op_records, "BatchNormalization")
+            if bn_idx is not None and bn_idx not in fused:
+                bn_op = op_records[bn_idx]
+                fused.add(bn_idx)
+                fused_names.append(bn_op.name)
+                fused_types.append("BN")
+                # BN output shape = Conv output shape.
+                # The fused op uses BN's output but Conv's compute cost.
+                # BN adds 4 elementwise ops per element (scale, bias, mean, var).
+                bn_elements = _num_elements(bn_op.output_shapes[0]) if bn_op.output_shapes else 0
+                current = MlirOpRecord(
+                    name=op.name,
+                    op_type="Conv",
+                    inputs=op.inputs,
+                    outputs=bn_op.outputs,
+                    input_shapes=op.input_shapes,
+                    output_shapes=bn_op.output_shapes,
+                    input_dtypes=op.input_dtypes,
+                    output_dtypes=bn_op.output_dtypes,
+                    attributes={
+                        **op.attributes,
+                        "fused_bn": True,
+                        "bn_extra_macs": (bn_elements or 0) * 4,
+                    },
+                )
+                # Update output_to_idx for the fused op's outputs
+                for out in bn_op.outputs:
+                    output_to_idx[out] = idx
+
+                # Check for ReLU consumer of BN output
+                relu_idx = _find_single_consumer(current, input_to_consumers, op_records, "Relu")
+                if relu_idx is not None and relu_idx not in fused:
+                    relu_op = op_records[relu_idx]
+                    fused.add(relu_idx)
+                    fused_names.append(relu_op.name)
+                    fused_types.append("ReLU")
+                    current = MlirOpRecord(
+                        name=op.name,
+                        op_type="Conv",
+                        inputs=current.inputs,
+                        outputs=relu_op.outputs,
+                        input_shapes=current.input_shapes,
+                        output_shapes=relu_op.output_shapes,
+                        input_dtypes=current.input_dtypes,
+                        output_dtypes=relu_op.output_dtypes,
+                        attributes={
+                            **current.attributes,
+                            "fused_relu": True,
+                        },
+                    )
+                    for out in relu_op.outputs:
+                        output_to_idx[out] = idx
+            else:
+                # Check for direct Conv + ReLU (no BN)
+                relu_idx = _find_single_consumer(current, input_to_consumers, op_records, "Relu")
+                if relu_idx is not None and relu_idx not in fused:
+                    relu_op = op_records[relu_idx]
+                    fused.add(relu_idx)
+                    fused_names.append(relu_op.name)
+                    fused_types.append("ReLU")
+                    current = MlirOpRecord(
+                        name=op.name,
+                        op_type="Conv",
+                        inputs=current.inputs,
+                        outputs=relu_op.outputs,
+                        input_shapes=current.input_shapes,
+                        output_shapes=relu_op.output_shapes,
+                        input_dtypes=current.input_dtypes,
+                        output_dtypes=relu_op.output_dtypes,
+                        attributes={
+                            **current.attributes,
+                            "fused_relu": True,
+                        },
+                    )
+                    for out in relu_op.outputs:
+                        output_to_idx[out] = idx
+
+            if len(fused_names) > 1:
+                fusion_log[current.name] = fused_names
+                current.attributes["fusion"] = "+".join(fused_types)
+            result.append(current)
+            continue
+
+        # --- Pattern: MatMul + Add → fused bias ---
+        if op.op_type in {"MatMul", "Gemm"}:
+            add_idx = _find_single_consumer(op, input_to_consumers, op_records, "Add")
+            if add_idx is not None and add_idx not in fused:
+                add_op = op_records[add_idx]
+                fused.add(add_idx)
+                fused_op = MlirOpRecord(
+                    name=op.name,
+                    op_type=op.op_type,
+                    inputs=op.inputs + [inp for inp in add_op.inputs if inp not in op.outputs],
+                    outputs=add_op.outputs,
+                    input_shapes=op.input_shapes,
+                    output_shapes=add_op.output_shapes,
+                    input_dtypes=op.input_dtypes,
+                    output_dtypes=add_op.output_dtypes,
+                    attributes={**op.attributes, "fused_bias": True, "fusion": "MatMul+Add"},
+                )
+                fusion_log[fused_op.name] = [op.name, add_op.name]
+                result.append(fused_op)
+                continue
+
+        result.append(op)
+
+    return result, fusion_log
+
+
+def _find_single_consumer(
+    producer: MlirOpRecord,
+    input_to_consumers: dict[str, list[int]],
+    op_records: list[MlirOpRecord],
+    target_type: str,
+) -> int | None:
+    """Find a single consumer of producer's first output with the given type.
+
+    Returns the consumer index only if:
+    - The producer has exactly one output
+    - That output has exactly one consumer
+    - The consumer is of the target type
+    """
+    if not producer.outputs:
+        return None
+    out_name = producer.outputs[0]
+    consumers = input_to_consumers.get(out_name, [])
+    if len(consumers) != 1:
+        return None
+    consumer_idx = consumers[0]
+    consumer = op_records[consumer_idx]
+    if consumer.op_type != target_type:
+        return None
+    # Ensure the target input is the first input (for BN/ReLU, the data input)
+    if consumer.inputs and consumer.inputs[0] == out_name:
+        return consumer_idx
+    return None
+
+
 def _lower_op_to_micro_ops(op: MlirOpRecord, config: HardwareConfig) -> tuple[list[IsaInstruction], dict[str, Any]]:
     if op.op_type == "Conv":
         return _lower_conv(op, config)
@@ -1649,6 +1835,12 @@ def compile_onnx_to_isa(
     model = onnx.load(model_path)
     _specialize_graph_inputs(model)
     op_records, value_map = _extract_ops(model)
+
+    # Apply operator fusion passes before lowering.
+    original_count = len(op_records)
+    op_records, fusion_log = _apply_fusion_passes(op_records)
+    fused_count = original_count - len(op_records)
+
     mlir_text = _build_mlir_text(op_records)
 
     instructions: list[IsaInstruction] = []
@@ -1684,6 +1876,8 @@ def compile_onnx_to_isa(
         "micro_op_histogram": micro_op_histogram,
         "schedule_summary": schedule_summary,
         "unknown_shape_outputs": unknown_shape_outputs,
+        "fused_ops": fused_count,
+        "fusion_log": fusion_log,
         "hardware_config": asdict(config),
     }
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")

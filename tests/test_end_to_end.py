@@ -68,6 +68,13 @@ def test_compile_and_simulate_sample_models(tmp_path: Path, model_name: str) -> 
         assert inst.sram_bank_conflicts >= 0
     assert artifacts.summary["unknown_shape_outputs"] == 0
     assert artifacts.summary["num_micro_ops"] >= artifacts.summary["num_nodes"]
+    # Fusion pass validation
+    assert "fused_ops" in artifacts.summary
+    assert artifacts.summary["fused_ops"] >= 0
+    if model_name == "resnet_mini":
+        # Conv+BN+ReLU should be fused (2 ops absorbed)
+        assert artifacts.summary["fused_ops"] == 2
+        assert "conv" in artifacts.summary.get("fusion_log", {})
     assert any(instruction.opcode.endswith("_TILE") or instruction.opcode.startswith("DMA_") for instruction in artifacts.instructions)
 
     trace = json.loads((output_dir / "perfetto_trace.json").read_text(encoding="utf-8"))

@@ -1,4 +1,5 @@
-from my_mlir_compiler.compiler import _broadcast_shapes, _compute_reuse_hit_rate, _dtype_multipliers, _elementwise_macs, _estimate_tiled_cycles, _make_instruction, _resolve_reshape_shape
+from my_mlir_compiler.compiler import _apply_fusion_passes, _broadcast_shapes, _compute_reuse_hit_rate, _dtype_multipliers, _elementwise_macs, _estimate_tiled_cycles, _make_instruction, _resolve_reshape_shape
+from my_mlir_compiler.ir_types import MlirOpRecord
 from my_mlir_compiler.config import HardwareConfig
 from my_mlir_compiler.ir_types import dtype_category
 
@@ -160,3 +161,68 @@ def test_double_buffer_overlaps_dma_and_compute() -> None:
     # With 3 tiles, savings should be meaningful (at least 20% faster)
     speedup = serial / pipelined
     assert speedup > 1.2, f"Expected speedup > 1.2, got {speedup:.2f}"
+
+
+def test_conv_bn_relu_fusion() -> None:
+    ops = [
+        MlirOpRecord(
+            name="conv", op_type="Conv",
+            inputs=["x", "w"], outputs=["conv_out"],
+            input_shapes=[[1, 3, 8, 8], [4, 3, 3, 3]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32", "f32"], output_dtypes=["f32"],
+            attributes={"kernel_shape": [3, 3]},
+        ),
+        MlirOpRecord(
+            name="bn", op_type="BatchNormalization",
+            inputs=["conv_out", "s", "b", "m", "v"], outputs=["bn_out"],
+            input_shapes=[[1, 4, 8, 8], [4], [4], [4], [4]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32"] * 5, output_dtypes=["f32"],
+        ),
+        MlirOpRecord(
+            name="relu", op_type="Relu",
+            inputs=["bn_out"], outputs=["relu_out"],
+            input_shapes=[[1, 4, 8, 8]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32"], output_dtypes=["f32"],
+        ),
+    ]
+    fused, log = _apply_fusion_passes(ops)
+    assert len(fused) == 1, f"Expected 1 fused op, got {len(fused)}"
+    assert fused[0].op_type == "Conv"
+    assert fused[0].outputs == ["relu_out"]  # final output is ReLU's output
+    assert fused[0].attributes.get("fused_bn") is True
+    assert fused[0].attributes.get("fused_relu") is True
+    assert fused[0].attributes.get("fusion") == "Conv+BN+ReLU"
+    assert "conv" in log
+    assert log["conv"] == ["conv", "bn", "relu"]
+
+
+def test_no_fusion_when_multi_consumer() -> None:
+    ops = [
+        MlirOpRecord(
+            name="conv", op_type="Conv",
+            inputs=["x", "w"], outputs=["conv_out"],
+            input_shapes=[[1, 3, 8, 8], [4, 3, 3, 3]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32", "f32"], output_dtypes=["f32"],
+        ),
+        MlirOpRecord(
+            name="relu", op_type="Relu",
+            inputs=["conv_out"], outputs=["relu_out"],
+            input_shapes=[[1, 4, 8, 8]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32"], output_dtypes=["f32"],
+        ),
+        MlirOpRecord(
+            name="add", op_type="Add",
+            inputs=["conv_out", "relu_out"], outputs=["add_out"],  # conv_out has 2 consumers
+            input_shapes=[[1, 4, 8, 8], [1, 4, 8, 8]],
+            output_shapes=[[1, 4, 8, 8]],
+            input_dtypes=["f32", "f32"], output_dtypes=["f32"],
+        ),
+    ]
+    fused, log = _apply_fusion_passes(ops)
+    # conv_out has 2 consumers (relu and add), so Conv+ReLU fusion should NOT happen
+    assert len(fused) == 3, f"Expected no fusion (3 ops), got {len(fused)}"
